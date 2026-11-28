@@ -161,6 +161,7 @@ for _col_sql in (
     "ALTER TABLE profiles ADD COLUMN last_error_type TEXT DEFAULT ''",
     "ALTER TABLE profiles ADD COLUMN last_error_at TIMESTAMP",
     "ALTER TABLE profiles ADD COLUMN last_error_alert_at TIMESTAMP",
+    "ALTER TABLE profiles ADD COLUMN silence_alerted BOOLEAN DEFAULT FALSE",
     "ALTER TABLE profiles ADD COLUMN silence_alerted BOOLEAN DEFAULT 0",
 ):
     try:
