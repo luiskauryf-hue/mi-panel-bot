@@ -61,6 +61,10 @@ class Profile(Base):
     foto_url = Column(String, default=""); enlace_anuncio = Column(String, default="")
     last_photo_path = Column(String, default="")  # copia local de la última foto resuelta (tarjeta Mini App)
     client_token = Column(String, default="")  # llave secreta del enlace directo de la cliente (sin Telegram)
+    last_error_type = Column(String, default="")  # último error reportado por la extensión (alarma)
+    last_error_at = Column(DateTime(timezone=True), nullable=True)
+    last_error_alert_at = Column(DateTime(timezone=True), nullable=True)  # cuándo salió el último aviso (dedupe 30 min)
+    silence_alerted = Column(Boolean, default=False)  # aviso de silencio ya enviado (se limpia al bumpear)
     paused = Column(Boolean, default=False); schedule_paused = Column(Boolean, default=False)
     interval_min = Column(Integer, default=16)
     pause_at_rd = Column(String, default=""); resume_at_rd = Column(String, default="")
@@ -152,11 +156,24 @@ try:
         _conn3.execute(_sql_text3("ALTER TABLE profiles ADD COLUMN client_token TEXT DEFAULT ''"))
 except Exception:
     pass
+# fix16 (alarma de errores + silencio): columnas nuevas en profiles, una por una.
+for _col_sql in (
+    "ALTER TABLE profiles ADD COLUMN last_error_type TEXT DEFAULT ''",
+    "ALTER TABLE profiles ADD COLUMN last_error_at TIMESTAMP",
+    "ALTER TABLE profiles ADD COLUMN last_error_alert_at TIMESTAMP",
+    "ALTER TABLE profiles ADD COLUMN silence_alerted BOOLEAN DEFAULT 0",
+):
+    try:
+        from sqlalchemy import text as _sql_text4
+        with engine.begin() as _conn4:
+            _conn4.execute(_sql_text4(_col_sql))
+    except Exception:
+        pass
 
 app = Flask(__name__)
 
 LOGIN_HTML = '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel v11 — Acceso</title>\n<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#1e293b;padding:24px;border-radius:12px;width:min(92vw,360px)}input,button{width:100%;padding:10px;border-radius:8px;border:1px solid #475569;margin-top:8px;box-sizing:border-box}button{background:#059669;color:#fff;border:0;font-weight:700}.err{color:#fda4af}</style></head>\n<body><form class="card" method="post"><h1>Panel SEBASTIÁN MEGA v11</h1>{% if error %}<p class="err">{{error}}</p>{% endif %}<label>Contraseña del panel<input type="password" name="password" required autofocus></label><button>Entrar</button></form></body></html>\n'
-INDEX_HTML = '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel v11</title>\n<style>body{font-family:system-ui;background:#020617;color:#e2e8f0;margin:0}.wrap{max-width:1100px;margin:auto;padding:16px}.card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:16px;margin:12px 0}input,select,textarea,button{padding:8px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0}button{background:#059669;color:#fff;border:0;font-weight:700;cursor:pointer}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}.warn{background:#451a03;border:1px solid #f59e0b;padding:12px;border-radius:10px;word-break:break-all}code{background:#1e293b;padding:2px 6px;border-radius:6px}</style></head>\n<body><div class="wrap"><h1>Panel SEBASTIÁN MEGA v11</h1><p>Hora RD: {{rd}} · Backend único · Cola por perfil</p>\n<form method="post" action="/logout"><button>Salir</button></form>\n{% if new_key %}<div class="warn"><b>Clave API nueva para {{new_codigo}} (cópiala ahora, no se vuelve a mostrar):</b><br><code>{{new_key}}</code><br>Pégala en el popup de la extensión v11 de ese perfil Dolphin.</div>{% endif %}\n<div class="card"><h2>+ Registrar perfil</h2><form method="post" action="/profiles"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid">\n<input name="dolphin_id" placeholder="ID Dolphin" required><input name="codigo" placeholder="Código (ej. Perfil-3)" required>\n<input name="modelo" placeholder="Modelo"><input name="telefono" placeholder="Teléfono"><input name="ubicacion" placeholder="Ubicación">\n<input name="foto_url" placeholder="URL foto"><input name="enlace_anuncio" placeholder="Enlace anuncio">\n<input name="interval_min" type="number" value="16" min="1"><label>Pausa RD <input name="pause_at_rd" type="time"></label><label>Reanuda RD <input name="resume_at_rd" type="time"></label>\n<select name="is_rental"><option value="0">Propio</option><option value="1">Renta</option></select>\n<input name="client_name" placeholder="Cliente (renta)"><input name="client_chat_id" placeholder="Chat ID cliente"><label>Vence renta <input name="rental_expires_at" type="datetime-local"></label>\n<textarea name="texto" placeholder="Texto del anuncio"></textarea></div><button>Guardar y generar clave</button></form></div>\n<div class="card"><h2>⏰ Horario para varios perfiles (RD)</h2><form method="post" action="/schedules/apply"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label><input type="checkbox" name="all_profiles" value="1"> 🌐 Todos los perfiles</label>{% for p in profiles %}<label><input type="checkbox" name="profile_ids" value="{{p.id}}"> {{p.codigo}}</label>{% endfor %}<label>Apagado RD <input name="pause_at_rd" type="time"></label><label>Encendido RD <input name="resume_at_rd" type="time"></label><label><input type="checkbox" name="clear_schedule" value="1"> ❌ Quitar horario a los marcados</label></div><button>Aplicar horario a marcados</button></form></div><div class="card"><h2>Grupos</h2><form method="post" action="/groups"><input type="hidden" name="csrf" value="{{csrf}}"><input name="nombre" placeholder="Nombre del grupo" required><button>Crear grupo</button></form>\n<p>{% for g in groups %}<code>{{g.nombre}}</code> {% endfor %}</p></div>\n<div class="card"><h2>💰 Ofertas de alquiler</h2><p>Estas son las opciones que la cliente ve al tocar <b>PAGAR SERVICIO</b> en su pantalla. Puedes agregar, <b>editar días y precio</b>, activar/desactivar o borrar cuando quieras; el cambio se ve al instante en su pantalla. El cobro lo coordinas tú: al elegir una, te llega el aviso a Telegram y tú extiendes el vencimiento desde aquí (Editar perfil).</p><form method="post" action="/offers"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label>Días <input name="days" type="number" min="1" value="7" required></label><label>Precio $ <input name="price" type="number" min="0" step="0.01" placeholder="100" required></label><label>Etiqueta (opcional) <input name="label" placeholder="Ej. Popular"></label><label>Orden <input name="sort" type="number" value="0"></label><label><input type="checkbox" name="is_offer" value="1"> 🏷️ Es oferta (sello OFERTA)</label><label><input type="checkbox" name="active" value="1" checked> ✅ Activa (visible)</label></div><button>Agregar oferta</button></form>{% for o in offers %}<div class="card" style="background:#1e293b"><form method="post" action="/offers/{{o.id}}/edit"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label>Días <input name="days" type="number" min="1" value="{{o.days}}" required></label><label>Precio $ <input name="price" type="number" min="0" step="0.01" value="{{o.price}}" required></label><label>Etiqueta <input name="label" value="{{o.label or \'\'}}"></label><label>Orden <input name="sort" type="number" value="{{o.sort}}"></label><label><input type="checkbox" name="is_offer" value="1" {% if o.is_offer %}checked{% endif %}> 🏷️ Es oferta</label><label><input type="checkbox" name="active" value="1" {% if o.active %}checked{% endif %}> ✅ Activa</label></div><button>Guardar cambios</button></form><form method="post" action="/offers/{{o.id}}/toggle" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>{{\'Desactivar\' if o.active else \'Activar\'}}</button></form> <form method="post" action="/offers/{{o.id}}/delete" style="display:inline" onsubmit="return confirm(\'¿Borrar esta oferta?\')"><input type="hidden" name="csrf" value="{{csrf}}"><button style="background:#be123c">Borrar</button></form></div>{% else %}<p>Sin ofertas todavía. Agrega la primera arriba (ej. 7 días por $100).</p>{% endfor %}</div>\n{% for p in profiles %}<div class="card"><h3>{{p.codigo}} <small>({{p.modelo or \'Sin nombre\'}})</small> — {{\'🔴 PAUSADA\' if p.paused else \'🟢 ACTIVA\'}}{% if p.is_rental %} · RENTA{% if p.rental_expired %} VENCIDA{% endif %}{% endif %}</h3>\n<p>Dolphin: <code>{{p.dolphin_id}}</code> · Tel: {{p.telefono or \'N/A\'}} · Ubicación: {{p.ubicacion or \'N/A\'}}<br>\nIntervalo: {{p.interval_min}} min · Pausa RD: {{p.pause_at_rd or \'—\'}} · Reanuda RD: {{p.resume_at_rd or \'—\'}}<br>\nÚltimo bump: {{p.last_bump_at_utc or \'Sin actividad\'}} · Bumps hoy: {{p.bumps_today}} · Total: {{p.bumps_total}} · Última señal: {{p.last_seen_at or \'nunca\'}}</p>\n<form method="post" action="/profiles/{{p.id}}/toggle" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>{{\'Reanudar\' if p.paused else \'Pausar\'}}</button></form>\n<form method="post" action="/profiles/{{p.id}}/photo" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>📸 Foto</button></form><form method="post" action="/profiles/{{p.id}}/regen-key" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>Regenerar clave API</button></form>{% if p.is_rental %}<div style="margin-top:8px">🔗 <b>Enlace de la cliente:</b> {% if p.client_token %}<input readonly value="{{base_url}}/cliente/{{p.client_token}}" onclick="this.select()" style="width:min(560px,90%)"> <form method="post" action="/profiles/{{p.id}}/client-link" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="regen" value="1"><button>Generar enlace nuevo</button></form><br><small>Cópialo y envíaselo a la cliente (ej. por WhatsApp). Al generar uno nuevo, el enlace viejo deja de servir.</small>{% else %}<form method="post" action="/profiles/{{p.id}}/client-link" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>Generar enlace</button></form>{% endif %}</div>{% endif %}\n<form method="post" action="/profiles/{{p.id}}/delete" style="display:inline" onsubmit="return confirm(\'¿Eliminar este perfil?\')"><input type="hidden" name="csrf" value="{{csrf}}"><button style="background:#be123c">Borrar</button></form>\n<details><summary>Editar</summary><form method="post" action="/profiles/{{p.id}}/edit"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid">\n<input name="modelo" value="{{p.modelo or \'\'}}" placeholder="Modelo"><input name="telefono" value="{{p.telefono or \'\'}}" placeholder="Teléfono">\n<input name="ubicacion" value="{{p.ubicacion or \'\'}}" placeholder="Ubicación"><input name="interval_min" type="number" value="{{p.interval_min}}">\n<label>Pausa RD <input name="pause_at_rd" type="time" value="{{p.pause_at_rd or \'\'}}"></label><label>Reanuda RD <input name="resume_at_rd" type="time" value="{{p.resume_at_rd or \'\'}}"></label>\n<select name="is_rental"><option value="0" {% if not p.is_rental %}selected{% endif %}>Propio</option><option value="1" {% if p.is_rental %}selected{% endif %}>Renta</option></select>\n<input name="client_name" value="{{p.client_name or \'\'}}" placeholder="Cliente"><input name="client_chat_id" value="{{p.client_chat_id or \'\'}}" placeholder="Chat ID cliente">\n<label>Vence <input name="rental_expires_at" type="datetime-local"></label><input name="foto_url" value="{{p.foto_url or \'\'}}" placeholder="URL foto de la modelo"><input name="enlace_anuncio" value="{{p.enlace_anuncio or \'\'}}" placeholder="Enlace del anuncio"><textarea name="texto">{{p.texto or \'\'}}</textarea></div><button>Guardar cambios</button></form></details></div>\n{% else %}<p>Sin perfiles todavía.</p>{% endfor %}\n</div></body></html>\n'
+INDEX_HTML = '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel v11</title>\n<style>body{font-family:system-ui;background:#020617;color:#e2e8f0;margin:0}.wrap{max-width:1100px;margin:auto;padding:16px}.card{background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:16px;margin:12px 0}input,select,textarea,button{padding:8px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#e2e8f0}button{background:#059669;color:#fff;border:0;font-weight:700;cursor:pointer}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}.warn{background:#451a03;border:1px solid #f59e0b;padding:12px;border-radius:10px;word-break:break-all}code{background:#1e293b;padding:2px 6px;border-radius:6px}</style></head>\n<body><div class="wrap"><h1>Panel SEBASTIÁN MEGA v11</h1><p>Hora RD: {{rd}} · Backend único · Cola por perfil</p>\n<form method="post" action="/logout"><button>Salir</button></form>\n{% if new_key %}<div class="warn"><b>Clave API nueva para {{new_codigo}} (cópiala ahora, no se vuelve a mostrar):</b><br><code>{{new_key}}</code><br>Pégala en el popup de la extensión v11 de ese perfil Dolphin.</div>{% endif %}\n<div class="card"><h2>+ Registrar perfil</h2><form method="post" action="/profiles"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid">\n<input name="dolphin_id" placeholder="ID Dolphin" required><input name="codigo" placeholder="Código (ej. Perfil-3)" required>\n<input name="modelo" placeholder="Modelo"><input name="telefono" placeholder="Teléfono"><input name="ubicacion" placeholder="Ubicación">\n<input name="foto_url" placeholder="URL foto"><input name="enlace_anuncio" placeholder="Enlace anuncio">\n<input name="interval_min" type="number" value="16" min="1"><label>Pausa RD <input name="pause_at_rd" type="time"></label><label>Reanuda RD <input name="resume_at_rd" type="time"></label>\n<select name="is_rental"><option value="0">Propio</option><option value="1">Renta</option></select>\n<input name="client_name" placeholder="Cliente (renta)"><input name="client_chat_id" placeholder="Chat ID cliente"><label>Vence renta <input name="rental_expires_at" type="datetime-local"></label>\n<textarea name="texto" placeholder="Texto del anuncio"></textarea></div><button>Guardar y generar clave</button></form></div>\n<div class="card"><h2>⏰ Horario para varios perfiles (RD)</h2><form method="post" action="/schedules/apply"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label><input type="checkbox" name="all_profiles" value="1"> 🌐 Todos los perfiles</label>{% for p in profiles %}<label><input type="checkbox" name="profile_ids" value="{{p.id}}"> {{p.codigo}}</label>{% endfor %}<label>Apagado RD <input name="pause_at_rd" type="time"></label><label>Encendido RD <input name="resume_at_rd" type="time"></label><label><input type="checkbox" name="clear_schedule" value="1"> ❌ Quitar horario a los marcados</label></div><button>Aplicar horario a marcados</button></form></div><div class="card"><h2>Grupos</h2><form method="post" action="/groups"><input type="hidden" name="csrf" value="{{csrf}}"><input name="nombre" placeholder="Nombre del grupo" required><button>Crear grupo</button></form>\n<p>{% for g in groups %}<code>{{g.nombre}}</code> {% endfor %}</p></div>\n<div class="card"><h2>💰 Ofertas de alquiler</h2><p>Estas son las opciones que la cliente ve al tocar <b>PAGAR SERVICIO</b> en su pantalla. Puedes agregar, <b>editar días y precio</b>, activar/desactivar o borrar cuando quieras; el cambio se ve al instante en su pantalla. El cobro lo coordinas tú: al elegir una, te llega el aviso a Telegram y tú extiendes el vencimiento desde aquí (Editar perfil).</p><form method="post" action="/offers"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label>Días <input name="days" type="number" min="1" value="7" required></label><label>Precio $ <input name="price" type="number" min="0" step="0.01" placeholder="100" required></label><label>Etiqueta (opcional) <input name="label" placeholder="Ej. Popular"></label><label>Orden <input name="sort" type="number" value="0"></label><label><input type="checkbox" name="is_offer" value="1"> 🏷️ Es oferta (sello OFERTA)</label><label><input type="checkbox" name="active" value="1" checked> ✅ Activa (visible)</label></div><button>Agregar oferta</button></form>{% for o in offers %}<div class="card" style="background:#1e293b"><form method="post" action="/offers/{{o.id}}/edit"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid"><label>Días <input name="days" type="number" min="1" value="{{o.days}}" required></label><label>Precio $ <input name="price" type="number" min="0" step="0.01" value="{{o.price}}" required></label><label>Etiqueta <input name="label" value="{{o.label or \'\'}}"></label><label>Orden <input name="sort" type="number" value="{{o.sort}}"></label><label><input type="checkbox" name="is_offer" value="1" {% if o.is_offer %}checked{% endif %}> 🏷️ Es oferta</label><label><input type="checkbox" name="active" value="1" {% if o.active %}checked{% endif %}> ✅ Activa</label></div><button>Guardar cambios</button></form><form method="post" action="/offers/{{o.id}}/toggle" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>{{\'Desactivar\' if o.active else \'Activar\'}}</button></form> <form method="post" action="/offers/{{o.id}}/delete" style="display:inline" onsubmit="return confirm(\'¿Borrar esta oferta?\')"><input type="hidden" name="csrf" value="{{csrf}}"><button style="background:#be123c">Borrar</button></form></div>{% else %}<p>Sin ofertas todavía. Agrega la primera arriba (ej. 7 días por $100).</p>{% endfor %}</div>\n{% for p in profiles %}<div class="card"><h3>{{p.codigo}} <small>({{p.modelo or \'Sin nombre\'}})</small> — {{\'🔴 PAUSADA\' if p.paused else \'🟢 ACTIVA\'}}{% if p.is_rental %} · RENTA{% if p.rental_expired %} VENCIDA{% endif %}{% endif %}</h3>\n<p>Dolphin: <code>{{p.dolphin_id}}</code> · Tel: {{p.telefono or \'N/A\'}} · Ubicación: {{p.ubicacion or \'N/A\'}}<br>\nIntervalo: {{p.interval_min}} min · Pausa RD: {{p.pause_at_rd or \'—\'}} · Reanuda RD: {{p.resume_at_rd or \'—\'}}<br>\nÚltimo bump: {{p.last_bump_at_utc or \'Sin actividad\'}} · Bumps hoy: {{p.bumps_today}} · Total: {{p.bumps_total}} · Última señal: {{p.last_seen_at or \'nunca\'}}{% if errors.get(p.id) %}<br>🚨 <b>Último error:</b> {{errors.get(p.id)}}{% endif %}</p>\n<form method="post" action="/profiles/{{p.id}}/toggle" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>{{\'Reanudar\' if p.paused else \'Pausar\'}}</button></form>\n<form method="post" action="/profiles/{{p.id}}/photo" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>📸 Foto</button></form><form method="post" action="/profiles/{{p.id}}/regen-key" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>Regenerar clave API</button></form>{% if p.is_rental %}<div style="margin-top:8px">🔗 <b>Enlace de la cliente:</b> {% if p.client_token %}<input readonly value="{{base_url}}/cliente/{{p.client_token}}" onclick="this.select()" style="width:min(560px,90%)"> <form method="post" action="/profiles/{{p.id}}/client-link" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="regen" value="1"><button>Generar enlace nuevo</button></form><br><small>Cópialo y envíaselo a la cliente (ej. por WhatsApp). Al generar uno nuevo, el enlace viejo deja de servir.</small>{% else %}<form method="post" action="/profiles/{{p.id}}/client-link" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button>Generar enlace</button></form>{% endif %}</div>{% endif %}\n<form method="post" action="/profiles/{{p.id}}/delete" style="display:inline" onsubmit="return confirm(\'¿Eliminar este perfil?\')"><input type="hidden" name="csrf" value="{{csrf}}"><button style="background:#be123c">Borrar</button></form>\n<details><summary>Editar</summary><form method="post" action="/profiles/{{p.id}}/edit"><input type="hidden" name="csrf" value="{{csrf}}"><div class="grid">\n<input name="modelo" value="{{p.modelo or \'\'}}" placeholder="Modelo"><input name="telefono" value="{{p.telefono or \'\'}}" placeholder="Teléfono">\n<input name="ubicacion" value="{{p.ubicacion or \'\'}}" placeholder="Ubicación"><input name="interval_min" type="number" value="{{p.interval_min}}">\n<label>Pausa RD <input name="pause_at_rd" type="time" value="{{p.pause_at_rd or \'\'}}"></label><label>Reanuda RD <input name="resume_at_rd" type="time" value="{{p.resume_at_rd or \'\'}}"></label>\n<select name="is_rental"><option value="0" {% if not p.is_rental %}selected{% endif %}>Propio</option><option value="1" {% if p.is_rental %}selected{% endif %}>Renta</option></select>\n<input name="client_name" value="{{p.client_name or \'\'}}" placeholder="Cliente"><input name="client_chat_id" value="{{p.client_chat_id or \'\'}}" placeholder="Chat ID cliente">\n<label>Vence <input name="rental_expires_at" type="datetime-local"></label><input name="foto_url" value="{{p.foto_url or \'\'}}" placeholder="URL foto de la modelo"><input name="enlace_anuncio" value="{{p.enlace_anuncio or \'\'}}" placeholder="Enlace del anuncio"><textarea name="texto">{{p.texto or \'\'}}</textarea></div><button>Guardar cambios</button></form></details></div>\n{% else %}<p>Sin perfiles todavía.</p>{% endfor %}\n</div></body></html>\n'
 
 def render_page(name, **ctx):
     # Siempre usar las pantallas v11 de adentro del archivo.
@@ -294,6 +311,25 @@ def tick(sess):
             p.next_bump_at_utc = now_utc() + timedelta(minutes=1)
             make_command(sess, p, "resume", {"reason": "schedule_rd"}, f"sched-resume:{p.id}:{rd_date()}:{p.resume_at_rd}")
             changed.append(p.codigo)
+        # Aviso de silencio: perfil activo (no pausado, fuera de su ventana de apagado
+        # RD, renta no vencida) que lleva más de (intervalo×2 + 15 min) sin reportar bump.
+        # Se exige además que el bump esté vencido por (intervalo + 15 min): así, al
+        # reanudar tras el horario de apagado, no salta un aviso falso (el bump recién
+        # programado tiene su tiempo de gracia). Un solo aviso hasta que vuelva a bumpear.
+        if (not p.paused) and (not p.rental_expired) and (not schedule_should_pause(p)) and (not getattr(p, "silence_alerted", False)):
+            _ref = p.last_bump_at_utc or p.created_at
+            _nbt = p.next_bump_at_utc
+            if _ref is not None and _nbt is not None:
+                if _ref.tzinfo is None: _ref = _ref.replace(tzinfo=timezone.utc)
+                if _nbt.tzinfo is None: _nbt = _nbt.replace(tzinfo=timezone.utc)
+                _iv = int(p.interval_min or 16)
+                _sin_bump_min = int((now_utc() - _ref).total_seconds() // 60)
+                _vencido_min = int((now_utc() - _nbt).total_seconds() // 60)
+                if _sin_bump_min > _iv * 2 + 15 and _vencido_min > _iv + 15:
+                    p.silence_alerted = True
+                    _txt = f"{_sin_bump_min//60}h {_sin_bump_min%60}m" if _sin_bump_min >= 60 else f"{_sin_bump_min}m"
+                    if ADMIN_CHAT_ID: enqueue_telegram(sess, ADMIN_CHAT_ID, f"🔇 <b>{esc(p.codigo)}</b> lleva {_txt} sin bumpear")
+                    changed.append(p.codigo)
         # Bump vencido y perfil vivo (<5 min)
         if (not p.paused) and p.next_bump_at_utc and p.last_seen_at:
             nbt = p.next_bump_at_utc if p.next_bump_at_utc.tzinfo else p.next_bump_at_utc.replace(tzinfo=timezone.utc)
@@ -324,7 +360,7 @@ def kb_admin_profile(p):
         [{"text": "📸 Foto", "callback_data": f"adm:photo:{p.id}"}],
     ]}
 def kb_global():
-    return {"keyboard": [[{"text": "📊 Ver Estados (🟢/🔴)"}, {"text": "📸 Foto de Todos"}], [{"text": "⏸️ Pausar todas"}, {"text": "▶️ Reanudar todas"}], [{"text": "⏰ Horarios"}]], "resize_keyboard": True, "is_persistent": True}
+    return {"keyboard": [[{"text": "📊 Ver Estados (🟢/🔴)"}, {"text": "📸 Foto de Todos"}], [{"text": "⏸️ Pausar todas"}, {"text": "▶️ Reanudar todas"}], [{"text": "⏰ Horarios"}, {"text": "👥 Varios"}], [{"text": "📋 Resumen de hoy"}]], "resize_keyboard": True, "is_persistent": True}
 def fmt_ampm(hhmm):
     if not hhmm or ":" not in hhmm: return "No"
     h, m = map(int, hhmm.split(":")); ap = "PM" if h >= 12 else "AM"; h = h % 12 or 12
@@ -413,6 +449,64 @@ def _sched_finish(sess, chat_id, payload, resume_val, idem):
     sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("sched%")).delete()
     sess.commit()
     enqueue_telegram(sess, chat_id, f"✅ Horario aplicado a {len(done)} perfil(es): {esc(', '.join(done))}\n⏸️ Apagado: {fmt_ampm(pause_val)} | ▶️ Encendido: {fmt_ampm(resume_val)} (RD)", kb_global())
+
+# ---------- Varios marcados: pausar / reanudar / foto / bump (mismo patrón que horarios) ----------
+MULTI_ACTIONS = {
+    "pause": ("⏸ Pausar varios", "pause", True),
+    "resume": ("▶️ Reanudar varios", "resume", False),
+    "photo": ("📸 Foto de varios", "photo", None),
+    "bump": ("⚡ Bump ahora a varios", "bump_now", None),
+}
+
+def _multi_set_pending(sess, chat_id, user_id, payload, anchor_profile_id):
+    sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("multi%")).delete()
+    pend = PendingInput(profile_id=int(anchor_profile_id), chat_id=str(chat_id), user_id=str(user_id or ""), field="multi_select", expires_at=time.time()+600, payload=json.dumps(payload))
+    sess.add(pend); sess.commit(); return pend
+
+def _multi_get_pending(sess, chat_id):
+    return sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("multi%")).filter(PendingInput.expires_at > time.time()).order_by(PendingInput.id.desc()).first()
+
+def _multi_toggle_kb(profiles, marked):
+    rows = []
+    for pr in profiles:
+        mark = "✅" if pr.id in marked else "⬜"
+        rows.append([{"text": f"{mark} {pr.codigo}", "callback_data": f"adm:multi_toggle:{pr.id}"}])
+    rows.append([{"text": "✅ Listo, aplicar", "callback_data": "adm:multi_apply"}, {"text": "❌ Cancelar", "callback_data": "adm:multi_cancel"}])
+    return {"inline_keyboard": rows}
+
+def _multi_menu_kb():
+    return {"inline_keyboard": [
+        [{"text": "⏸ Pausar varios", "callback_data": "adm:multi_start:pause"}, {"text": "▶️ Reanudar varios", "callback_data": "adm:multi_start:resume"}],
+        [{"text": "📸 Foto de varios", "callback_data": "adm:multi_start:photo"}, {"text": "⚡ Bump ahora a varios", "callback_data": "adm:multi_start:bump"}],
+        [{"text": "❌ Cancelar", "callback_data": "adm:multi_cancel"}]]}
+
+def _multi_apply(sess, chat_id, payload, idem):
+    action = payload.get("action", ""); ids = payload.get("ids", [])
+    label, ctype, paused = MULTI_ACTIONS.get(action, ("", "", None))
+    targets = [sess.query(Profile).filter_by(id=int(pid)).first() for pid in ids]
+    targets = [t for t in targets if t]
+    sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("multi%")).delete()
+    if not targets or not ctype:
+        sess.commit(); enqueue_telegram(sess, chat_id, "⚠️ No se marcó ningún perfil. Nada aplicado.", kb_global()); return
+    fan_out(sess, targets, ctype, {"reason": "admin_multi"}, idem, paused=paused)
+    nombres = ", ".join(t.codigo for t in targets)
+    enqueue_telegram(sess, chat_id, f"✅ <b>{esc(label)}</b> aplicado a {len(targets)} perfil(es): {esc(nombres)}", kb_global())
+
+def resumen_hoy_text(sess):
+    profiles = sess.query(Profile).order_by(Profile.id).all()
+    if not profiles: return "📋 <b>RESUMEN DE HOY</b>\nSin perfiles todavía."
+    lines = []
+    for p in profiles:
+        estado = "PAUSADA" if p.paused else "ACTIVA"
+        icon = "🔴" if p.paused else "🟢"
+        bt = p.bumps_today if p.bumps_date == rd_date() else 0
+        lb = p.last_bump_at_utc
+        if lb is not None and lb.tzinfo is None: lb = lb.replace(tzinfo=timezone.utc)
+        lb_txt = lb.astimezone(RD_TZ).strftime("%I:%M %p") if lb else "—"
+        err = _last_error_txt(p)
+        err_txt = f" · 🚨 {esc(err)}" if err else " · Sin errores"
+        lines.append(f"{icon} <b>{esc(p.codigo)}</b> — {estado} · Bumps hoy: {bt} · Último: {lb_txt}{err_txt}")
+    return "📋 <b>RESUMEN DE HOY</b> (hora RD)\n" + "\n".join(lines)
 
 def parse_hora(texto):
     t = texto.strip().upper(); import re
@@ -511,6 +605,31 @@ def telegram_webhook():
                 elif action == "sched_cancel":
                     sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("sched%")).delete(); sess.commit()
                     enqueue_telegram(sess, chat_id, "❌ Horarios cancelado.", kb_global())
+                elif action == "multi_menu":
+                    enqueue_telegram(sess, chat_id, "👥 <b>Varios marcados</b>\n¿Qué quieres hacer con los perfiles que marques?", _multi_menu_kb())
+                elif action == "multi_start" and len(parts) >= 3:
+                    maction = parts[2]
+                    if maction not in MULTI_ACTIONS: enqueue_telegram(sess, chat_id, "⚠️ Acción no válida.", kb_global())
+                    elif not profiles: enqueue_telegram(sess, chat_id, "Sin perfiles todavía.", kb_global())
+                    else:
+                        _multi_set_pending(sess, chat_id, user_id, {"action": maction, "ids": []}, profiles[0].id)
+                        enqueue_telegram(sess, chat_id, f"{MULTI_ACTIONS[maction][0]}\nMarca los perfiles (toca para ✅/⬜) y luego <b>✅ Listo, aplicar</b>:", _multi_toggle_kb(profiles, []))
+                elif action == "multi_toggle" and len(parts) >= 3:
+                    pend = _multi_get_pending(sess, chat_id)
+                    if pend:
+                        payload = _pend_payload(pend); ids = payload.get("ids", []); pid = int(parts[2])
+                        ids = [i for i in ids if i != pid] if pid in ids else ids + [pid]
+                        payload["ids"] = ids; pend.payload = json.dumps(payload); pend.expires_at = time.time()+600; sess.commit()
+                        enqueue_telegram(sess, chat_id, f"👥 Marcados: {len(ids)}. Toca para cambiar y luego <b>✅ Listo, aplicar</b>:", _multi_toggle_kb(profiles, ids))
+                elif action == "multi_apply":
+                    pend = _multi_get_pending(sess, chat_id)
+                    if not pend: enqueue_telegram(sess, chat_id, "⚠️ No hay selección en curso. Toca 👥 Varios para empezar.", kb_global())
+                    else: _multi_apply(sess, chat_id, _pend_payload(pend), idem)
+                elif action == "multi_cancel":
+                    sess.query(PendingInput).filter_by(chat_id=str(chat_id)).filter(PendingInput.field.like("multi%")).delete(); sess.commit()
+                    enqueue_telegram(sess, chat_id, "❌ Cancelado.", kb_global())
+                elif action == "resumen":
+                    enqueue_telegram(sess, chat_id, resumen_hoy_text(sess), kb_global())
                 elif action in ("pause", "resume", "bump", "last_bump", "menu_pause", "menu_resume", "menu_interval") and len(parts) >= 3:
                     p = sess.query(Profile).filter_by(id=int(parts[2])).first()
                     if p:
@@ -627,6 +746,10 @@ def telegram_webhook():
                 if texto == "⏰ Horarios":
                     kb = {"inline_keyboard": [[{"text": "👤 Un perfil", "callback_data": "adm:sched_one_menu"}], [{"text": "👥 Varios perfiles", "callback_data": "adm:sched_multi_start"}], [{"text": "🌐 Todos", "callback_data": "adm:sched_all_start"}], [{"text": "❌ Cancelar", "callback_data": "adm:sched_cancel"}]]}
                     enqueue_telegram(sess, chat_id, "⏰ <b>Horarios (RD)</b>\n¿A quiénes quieres aplicar el horario?", kb)
+                elif texto == "👥 Varios":
+                    enqueue_telegram(sess, chat_id, "👥 <b>Varios marcados</b>\n¿Qué quieres hacer con los perfiles que marques?", _multi_menu_kb())
+                elif texto == "📋 Resumen de hoy":
+                    enqueue_telegram(sess, chat_id, resumen_hoy_text(sess), kb_global())
                 elif texto in ("📊 Ver Estados (🟢/🔴)", "/estado"):
                     enqueue_telegram(sess, chat_id, "📊 <b>ESTADO GENERAL</b>\n" + "\n".join(profile_status_line(p) for p in profiles), kb_global())
                 elif texto == "📸 Foto de Todos":
@@ -680,8 +803,9 @@ def logout(): session.clear(); return redirect(url_for("login"))
 def index():
     sess = db(); profiles = sess.query(Profile).order_by(Profile.id.desc()).all(); groups = sess.query(Group).all()
     offers = sess.query(RentalOffer).order_by(RentalOffer.sort.asc(), RentalOffer.days.asc(), RentalOffer.id.asc()).all()
+    errors = {p.id: _last_error_txt(p) for p in profiles if _last_error_txt(p)}
     new_key = session.pop("new_api_key", ""); new_codigo = session.pop("new_codigo", ""); sess.close()
-    return render_page("index.html", profiles=profiles, groups=groups, offers=offers, csrf=csrf_token(), new_key=new_key, new_codigo=new_codigo, rd=rd_now().strftime("%I:%M %p"), base_url=public_base_url())
+    return render_page("index.html", profiles=profiles, groups=groups, offers=offers, errors=errors, csrf=csrf_token(), new_key=new_key, new_codigo=new_codigo, rd=rd_now().strftime("%I:%M %p"), base_url=public_base_url())
 
 @app.route("/profiles", methods=["POST"])
 @app.route("/agregar", methods=["POST"])
@@ -983,6 +1107,7 @@ def api_report_bump():
         today = rd_date()
         if p.bumps_date != today: p.bumps_date = today; p.bumps_today = 0
         p.bumps_today += 1; p.bumps_total += 1; p.last_bump_at_utc = now_utc(); p.last_seen_at = now_utc()
+        p.silence_alerted = False  # volvió a bumpear: el aviso de silencio se rearma
         p.next_bump_at_utc = now_utc() + timedelta(minutes=int(p.interval_min or 16))
     sess.commit()
     destino = p.client_chat_id if (p.is_rental and p.client_chat_id) else ADMIN_CHAT_ID
@@ -1005,6 +1130,52 @@ def api_report_bump():
         caption += f"\n🔎 Imágenes en la página: {esc(_dbg[:350])}"
     enqueue_telegram(sess, destino, text=caption, reply_markup=kb, photo_path=photo_path, caption=caption)
     sess.close(); return jsonify({"ok": True})
+
+# ---------- Alarma de errores (la extensión detecta, el servidor avisa) ----------
+ERROR_LABELS = {
+    "sesion_cerrada": "Sesión cerrada (hay que iniciar sesión)",
+    "mantenimiento": "Sitio en mantenimiento",
+    "cuenta_bloqueada": "Cuenta bloqueada por el sitio",
+    "aviso_amarillo": "Aviso amarillo sin corregir",
+    "pagina_pegada": "Página pegada (no aparece BUMP TO TOP)",
+}
+ERROR_DEDUPE_SEC = 1800  # mismo perfil + mismo tipo en menos de 30 min: no repetir el aviso
+
+def _last_error_txt(p):
+    """Texto corto del último error del perfil (para resumen y panel), o '' si no hay."""
+    et = getattr(p, "last_error_type", "") or ""
+    if not et: return ""
+    hora = ""
+    at = getattr(p, "last_error_at", None)
+    if at is not None:
+        if at.tzinfo is None: at = at.replace(tzinfo=timezone.utc)
+        hora = at.astimezone(RD_TZ).strftime("%d/%m %I:%M %p")
+    return f"{ERROR_LABELS.get(et, et)}" + (f" · {hora} RD" if hora else "")
+
+@app.route("/api/v1/report-error", methods=["POST"])
+def api_report_error():
+    sess = db(); p = auth_profile(sess)
+    if not p: sess.close(); return jsonify({"ok": False, "error": "auth"}), 401
+    body = request.get_json(silent=True) or {}
+    etype = str(body.get("error_type", "")).strip()
+    if etype not in ERROR_LABELS:
+        sess.close(); return jsonify({"ok": False, "error": "tipo_invalido"}), 400
+    now = now_utc()
+    # Dedupe: mismo perfil + mismo tipo con aviso en los últimos 30 min -> guardar
+    # el error (hora fresca) pero NO encolar otro aviso.
+    last_alert = getattr(p, "last_error_alert_at", None)
+    if last_alert is not None and last_alert.tzinfo is None:
+        last_alert = last_alert.replace(tzinfo=timezone.utc)
+    same_recent = (getattr(p, "last_error_type", "") == etype and last_alert is not None
+                   and (now - last_alert).total_seconds() < ERROR_DEDUPE_SEC)
+    p.last_error_type = etype; p.last_error_at = now; p.last_seen_at = now
+    alerted = False
+    if not same_recent:
+        p.last_error_alert_at = now; alerted = True
+        # El aviso va SOLO al chat admin, nunca al cliente de renta.
+        if ADMIN_CHAT_ID:
+            enqueue_telegram(sess, ADMIN_CHAT_ID, f"🚨 <b>{esc(p.codigo)}</b> — {ERROR_LABELS[etype]} ({rd_now().strftime('%I:%M %p')} RD)")
+    sess.commit(); sess.close(); return jsonify({"ok": True, "alerted": alerted})
 
 # Compatibilidad mínima con rutas v10 (sin auth -> ahora exigen clave)
 @app.route("/api/perfil/<dolphin_id>", methods=["GET"])
