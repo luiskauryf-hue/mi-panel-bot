@@ -1,7 +1,7 @@
 # SEBASTIÁN MEGA v11 — Backend único
 # Un solo dueño del bot de Telegram (webhook), cola por perfil, estado deseado persistente.
 # La extensión NO contiene el token: se autentica con una api_key por perfil.
-import os, json, time, hmac, hashlib, secrets, threading, html, shutil
+import os, json, time, hmac, hashlib, secrets, threading, html, shutil, random
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import requests
@@ -66,6 +66,10 @@ class Profile(Base):
     last_error_alert_at = Column(DateTime(timezone=True), nullable=True)  # cuándo salió el último aviso (dedupe 30 min)
     silence_alerted = Column(Boolean, default=False)  # aviso de silencio ya enviado (se limpia al bumpear)
     paused = Column(Boolean, default=False); schedule_paused = Column(Boolean, default=False)
+    # fix18: pausa/reanudar en lote ESCALONADA. pending_paused = estado al que debe pasar
+    # el perfil cuando llegue pending_paused_at (lo aplica tick, de uno en uno).
+    pending_paused = Column(Boolean, nullable=True)
+    pending_paused_at = Column(DateTime(timezone=True), nullable=True)
     interval_min = Column(Integer, default=16)
     pause_at_rd = Column(String, default=""); resume_at_rd = Column(String, default="")
     next_bump_at_utc = Column(DateTime(timezone=True), nullable=True)
@@ -101,6 +105,8 @@ class Command(Base):
     idempotency_key = Column(String, unique=True, nullable=False)
     status = Column(String, default="pending")  # pending|acked|failed
     attempts = Column(Integer, default=0)
+    # fix18: entrega escalonada — el heartbeat no entrega la orden antes de esta hora.
+    deliver_after = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=now_utc)
     acked_at = Column(DateTime(timezone=True), nullable=True); ack_detail = Column(Text, default="")
 
@@ -170,6 +176,19 @@ for _col_sql in (
             _conn4.execute(_sql_text4(_col_sql))
     except Exception:
         pass
+# fix18 (escalón en lote): pausa programada por perfil + entrega diferida de órdenes.
+# OJO Postgres: BOOLEAN sin DEFAULT 0 (nullable, sin default: vale NULL hasta programarse).
+for _col_sql18 in (
+    "ALTER TABLE profiles ADD COLUMN pending_paused BOOLEAN",
+    "ALTER TABLE profiles ADD COLUMN pending_paused_at TIMESTAMP",
+    "ALTER TABLE commands ADD COLUMN deliver_after TIMESTAMP",
+):
+    try:
+        from sqlalchemy import text as _sql_text18
+        with engine.begin() as _conn18:
+            _conn18.execute(_sql_text18(_col_sql18))
+    except Exception:
+        pass
 
 app = Flask(__name__)
 
@@ -196,6 +215,23 @@ def enqueue_telegram(sess, chat_id, text="", reply_markup=None, photo_path="", c
     sess.add(OutboundMessage(chat_id=str(chat_id), kind=kind, text=body, photo_path=photo_path or "",
                              reply_markup=json.dumps(reply_markup) if reply_markup else ""))
     sess.commit()
+
+def edit_telegram_message(chat_id, message_id, text, reply_markup=None):
+    # fix17: edita un mensaje ya enviado (toggles ✅/⬜ de "varios": UN solo panel,
+    # sin mandar un mensaje nuevo por cada toque). Directo por API, igual que
+    # answerCallbackQuery: la cola saliente es solo para mensajes nuevos.
+    # Devuelve True si Telegram aceptó la edición; si falla (mensaje viejo, borrado,
+    # sin cambios, etc.), el llamador manda un mensaje nuevo por la cola.
+    if not TELEGRAM_BOT_TOKEN or not message_id:
+        return False
+    payload = {"chat_id": str(chat_id), "message_id": int(message_id), "text": text[:4096], "parse_mode": "HTML"}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText", json=payload, timeout=TG_TIMEOUT)
+        return bool(r.ok and (r.json() or {}).get("ok"))
+    except Exception:
+        return False
 
 def _tg_send_once(msg):
     if not TELEGRAM_BOT_TOKEN:
@@ -256,16 +292,19 @@ if OUTBOUND_ENABLED and os.environ.get("FLASK_ENV") != "testing":
     threading.Thread(target=outbound_worker, daemon=True).start()
 
 # ---------- Estado deseado / comandos ----------
-def make_command(sess, profile, ctype, payload, idem_prefix):
+def make_command(sess, profile, ctype, payload, idem_prefix, deliver_after=None):
     key = f"{idem_prefix}:{profile.id}:{ctype}"
     existing = sess.query(Command).filter_by(idempotency_key=key).first()
     if existing: return existing
-    cmd = Command(profile_id=profile.id, type=ctype, payload=json.dumps(payload or {}), idempotency_key=key)
+    cmd = Command(profile_id=profile.id, type=ctype, payload=json.dumps(payload or {}), idempotency_key=key, deliver_after=deliver_after)
     sess.add(cmd); return cmd
 
 def apply_desired(sess, profile, paused=None, interval_min=None, pause_at_rd=None, resume_at_rd=None):
     if paused is not None:
         profile.paused = bool(paused)
+        # Una orden inmediata (un perfil, panel, cajita) gana sobre cualquier pausa
+        # escalonada pendiente: se cancela lo programado.
+        profile.pending_paused = None; profile.pending_paused_at = None
         if not paused and not profile.next_bump_at_utc:
             profile.next_bump_at_utc = now_utc() + timedelta(minutes=int(profile.interval_min or 16))
     if interval_min is not None: profile.interval_min = max(1, int(interval_min))
@@ -273,11 +312,27 @@ def apply_desired(sess, profile, paused=None, interval_min=None, pause_at_rd=Non
     if resume_at_rd is not None: profile.resume_at_rd = resume_at_rd or ""
 
 def fan_out(sess, profiles, ctype, payload, idem_prefix, paused=None):
+    # fix18 — ESCALÓN: en lote, nada cambia todo a la vez.
+    # - pause/resume a varios: NO se voltea `paused` al instante. Se programa el cambio
+    #   por perfil (pending_paused + hora) con 8-15 s al azar entre uno y otro, y tick()
+    #   lo aplica de uno en uno creando la orden en ese momento. Si llega otra orden
+    #   contraria antes, reemplaza a la pendiente.
+    # - foto/bump_now a varios: la orden se crea con deliver_after escalonado; el
+    #   heartbeat no la entrega hasta que llegue su turno.
+    # - Un solo perfil: inmediato, como siempre.
     cmds = []
+    stagger = len(profiles) > 1
+    acc = 0  # segundos acumulados: el primero sale ya, cada siguiente espera su turno
+    base = now_utc()
     for i, p in enumerate(profiles):
-        pl = dict(payload or {}); pl.setdefault("delay_seconds", i * 3)
+        if i > 0: acc += random.randint(8, 15)
+        turn_at = base + timedelta(seconds=acc)
+        if paused is not None and stagger:
+            p.pending_paused = bool(paused); p.pending_paused_at = turn_at
+            continue  # la orden pause/resume la crea tick() al aplicar el cambio
+        pl = dict(payload or {}); pl.setdefault("delay_seconds", 0)
         if paused is not None: apply_desired(sess, p, paused=paused)
-        cmds.append(make_command(sess, p, ctype, pl, idem_prefix))
+        cmds.append(make_command(sess, p, ctype, pl, idem_prefix, deliver_after=(turn_at if stagger else None)))
     sess.commit(); return cmds
 
 def schedule_should_pause(profile, t=None):
@@ -297,18 +352,34 @@ def tick(sess):
             exp = exp.replace(tzinfo=timezone.utc)
         if p.is_rental and exp is not None and not p.rental_expired and now_utc() >= exp:
             p.rental_expired = True; p.paused = True
+            p.pending_paused = None; p.pending_paused_at = None  # el vencimiento gana sobre lo programado
             make_command(sess, p, "pause", {"reason": "rental_expired"}, f"expire:{p.id}:{int(p.rental_expires_at.timestamp())}")
             if p.client_chat_id: enqueue_telegram(sess, p.client_chat_id, "🔒 Tu renta venció y el anuncio quedó pausado. Escribe a soporte para renovar.")
             if ADMIN_CHAT_ID: enqueue_telegram(sess, ADMIN_CHAT_ID, f"🔒 Renta vencida: <b>{esc(p.codigo)}</b> pausado automáticamente.")
             changed.append(p.codigo); continue
+        # fix18: pausa/reanudar ESCALONADA programada por fan_out. Al llegar su turno,
+        # se voltea el estado y se crea la orden en ese momento (de uno en uno).
+        if getattr(p, "pending_paused", None) is not None and p.pending_paused_at is not None:
+            _pat = p.pending_paused_at if p.pending_paused_at.tzinfo else p.pending_paused_at.replace(tzinfo=timezone.utc)
+            if now_utc() >= _pat:
+                _target = bool(p.pending_paused)
+                p.pending_paused = None; p.pending_paused_at = None
+                if _target != bool(p.paused):
+                    p.paused = _target
+                    if not _target and not p.next_bump_at_utc:
+                        p.next_bump_at_utc = now_utc() + timedelta(minutes=int(p.interval_min or 16))
+                    make_command(sess, p, "pause" if _target else "resume", {"reason": "stagger"}, f"stagger:{p.id}:{int(_pat.timestamp())}")
+                    changed.append(p.codigo)
         # Horario RD por ventana (no minuto exacto)
         should = schedule_should_pause(p)
         if should and not p.paused:
             p.paused = True; p.schedule_paused = True
+            p.pending_paused = None; p.pending_paused_at = None  # el horario manda sobre lo programado
             make_command(sess, p, "pause", {"reason": "schedule_rd"}, f"sched-pause:{p.id}:{rd_date()}:{p.pause_at_rd}")
             changed.append(p.codigo)
         elif not should and p.schedule_paused:
             p.paused = False; p.schedule_paused = False
+            p.pending_paused = None; p.pending_paused_at = None
             p.next_bump_at_utc = now_utc() + timedelta(minutes=1)
             make_command(sess, p, "resume", {"reason": "schedule_rd"}, f"sched-resume:{p.id}:{rd_date()}:{p.resume_at_rd}")
             changed.append(p.codigo)
@@ -317,7 +388,7 @@ def tick(sess):
         # Se exige además que el bump esté vencido por (intervalo + 15 min): así, al
         # reanudar tras el horario de apagado, no salta un aviso falso (el bump recién
         # programado tiene su tiempo de gracia). Un solo aviso hasta que vuelva a bumpear.
-        if (not p.paused) and (not p.rental_expired) and (not schedule_should_pause(p)) and (not getattr(p, "silence_alerted", False)):
+        if (not p.paused) and (not p.rental_expired) and (not schedule_should_pause(p)) and (not getattr(p, "silence_alerted", False)) and getattr(p, "pending_paused", None) is None:
             _ref = p.last_bump_at_utc or p.created_at
             _nbt = p.next_bump_at_utc
             if _ref is not None and _nbt is not None:
@@ -331,8 +402,9 @@ def tick(sess):
                     _txt = f"{_sin_bump_min//60}h {_sin_bump_min%60}m" if _sin_bump_min >= 60 else f"{_sin_bump_min}m"
                     if ADMIN_CHAT_ID: enqueue_telegram(sess, ADMIN_CHAT_ID, f"🔇 <b>{esc(p.codigo)}</b> lleva {_txt} sin bumpear")
                     changed.append(p.codigo)
-        # Bump vencido y perfil vivo (<5 min)
-        if (not p.paused) and p.next_bump_at_utc and p.last_seen_at:
+        # Bump vencido y perfil vivo (<5 min). Si tiene una pausa escalonada en camino,
+        # no crearle un bump que quedaría huérfano al apagarse.
+        if (not p.paused) and getattr(p, "pending_paused", None) is not True and p.next_bump_at_utc and p.last_seen_at:
             nbt = p.next_bump_at_utc if p.next_bump_at_utc.tzinfo else p.next_bump_at_utc.replace(tzinfo=timezone.utc)
             lst = p.last_seen_at if p.last_seen_at.tzinfo else p.last_seen_at.replace(tzinfo=timezone.utc)
             if now_utc() >= nbt and (now_utc() - lst).total_seconds() < 300:
@@ -346,7 +418,7 @@ def tick_worker():
         try:
             sess = db(); tick(sess); sess.close()
         except Exception: pass
-        time.sleep(60)
+        time.sleep(15)  # fix18: 15 s (antes 60) para que el escalón de 8-15 s se aplique fino
 if os.environ.get("FLASK_ENV") != "testing":
     threading.Thread(target=tick_worker, daemon=True).start()
 
@@ -373,7 +445,7 @@ def profile_status_line(p):
     if p.next_bump_at_utc and not p.paused:
         nbt = p.next_bump_at_utc if p.next_bump_at_utc.tzinfo else p.next_bump_at_utc.replace(tzinfo=timezone.utc)
         secs = max(0, int((nbt - now_utc()).total_seconds())); nxt = f"Próx: {secs//60}m {secs%60}s"
-    return f"{icon} <b>{esc(p.codigo)}</b> — {'PAUSADA' if p.paused else 'Activa'} {nxt} | Pausa {fmt_ampm(p.pause_at_rd)} Reanuda {fmt_ampm(p.resume_at_rd)} | {'en línea' if alive else 'sin señal'}"
+    return f"{icon} <b>{esc(p.codigo)}</b> — {'PAUSADA' if p.paused else 'Activa'} {nxt} | Pausa {fmt_ampm(p.pause_at_rd)} Reanuda {fmt_ampm(p.resume_at_rd)} | {'en línea' if alive else 'sin señal'}" + (f" | ⏳ {'apagándose…' if p.pending_paused else 'encendiéndose…'}" if getattr(p, "pending_paused", None) is not None else "")
 
 def send_rental_menu(sess, chat_id, p):
     if p.rental_expired:
@@ -491,7 +563,10 @@ def _multi_apply(sess, chat_id, payload, idem):
         sess.commit(); enqueue_telegram(sess, chat_id, "⚠️ No se marcó ningún perfil. Nada aplicado.", kb_global()); return
     fan_out(sess, targets, ctype, {"reason": "admin_multi"}, idem, paused=paused)
     nombres = ", ".join(t.codigo for t in targets)
-    enqueue_telegram(sess, chat_id, f"✅ <b>{esc(label)}</b> aplicado a {len(targets)} perfil(es): {esc(nombres)}", kb_global())
+    extra = ""
+    if len(targets) > 1:
+        extra = "\n⏳ Se aplicará <b>de uno en uno</b> (~10 s entre cada uno), no todos a la vez." if paused is not None else "\n⏳ Las órdenes se entregarán <b>de una en una</b> (~10 s entre cada una)."
+    enqueue_telegram(sess, chat_id, f"✅ <b>{esc(label)}</b> aplicado a {len(targets)} perfil(es): {esc(nombres)}{extra}", kb_global())
 
 def resumen_hoy_text(sess):
     profiles = sess.query(Profile).order_by(Profile.id).all()
@@ -537,6 +612,7 @@ def telegram_webhook():
         # Callbacks
         if "callback_query" in update:
             cb = update["callback_query"]; chat_id = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+            msg_id = cb.get("message", {}).get("message_id")  # fix17: para editar el panel en vez de mandar uno nuevo
             user_id = str(cb.get("from", {}).get("id", "")); data = cb.get("data", "") or ""
             # answerCallbackQuery directo (rápido, no por cola)
             if TELEGRAM_BOT_TOKEN:
@@ -550,10 +626,10 @@ def telegram_webhook():
                 profiles = sess.query(Profile).order_by(Profile.id).all()
                 if action == "pause_all":
                     fan_out(sess, profiles, "pause", {"reason": "admin"}, idem, paused=True)
-                    enqueue_telegram(sess, chat_id, f"🔴 Pausar todas: {len(profiles)} órdenes creadas. Cada perfil confirmará por heartbeat.", kb_global())
+                    enqueue_telegram(sess, chat_id, f"🔴 Pausar todas: {len(profiles)} perfil(es) se apagarán <b>de uno en uno</b> (~10 s entre cada uno). Cada perfil confirmará por heartbeat.", kb_global())
                 elif action == "resume_all":
                     fan_out(sess, profiles, "resume", {"reason": "admin"}, idem, paused=False)
-                    enqueue_telegram(sess, chat_id, f"🟢 Reanudar todas: {len(profiles)} órdenes escalonadas creadas.", kb_global())
+                    enqueue_telegram(sess, chat_id, f"🟢 Reanudar todas: {len(profiles)} perfil(es) se encenderán <b>de uno en uno</b> (~10 s entre cada uno).", kb_global())
                 elif action == "status":
                     lines = [profile_status_line(p) for p in profiles] or ["Sin perfiles"]
                     enqueue_telegram(sess, chat_id, "📊 <b>ESTADO GENERAL</b>\n" + "\n".join(lines), kb_global())
@@ -586,7 +662,9 @@ def telegram_webhook():
                         payload = _pend_payload(pend); ids = payload.get("ids", []); pid = int(parts[2])
                         ids = [i for i in ids if i != pid] if pid in ids else ids + [pid]
                         pend.payload = json.dumps({"ids": ids}); pend.expires_at = time.time()+600; sess.commit()
-                        enqueue_telegram(sess, chat_id, f"👥 Marcados: {len(ids)}. Toca para cambiar y luego <b>Aplicar a marcados</b>:", _sched_toggle_kb(profiles, ids))
+                        _txt = f"👥 Marcados: {len(ids)}. Toca para cambiar y luego <b>Aplicar a marcados</b>:"
+                        _kb = _sched_toggle_kb(profiles, ids)
+                        if not edit_telegram_message(chat_id, msg_id, _txt, _kb): enqueue_telegram(sess, chat_id, _txt, _kb)
                 elif action == "sched_apply":
                     pend = _sched_get_pending(sess, chat_id)
                     ids = _pend_payload(pend).get("ids", []) if pend else []
@@ -621,7 +699,9 @@ def telegram_webhook():
                         payload = _pend_payload(pend); ids = payload.get("ids", []); pid = int(parts[2])
                         ids = [i for i in ids if i != pid] if pid in ids else ids + [pid]
                         payload["ids"] = ids; pend.payload = json.dumps(payload); pend.expires_at = time.time()+600; sess.commit()
-                        enqueue_telegram(sess, chat_id, f"👥 Marcados: {len(ids)}. Toca para cambiar y luego <b>✅ Listo, aplicar</b>:", _multi_toggle_kb(profiles, ids))
+                        _txt = f"👥 Marcados: {len(ids)}. Toca para cambiar y luego <b>✅ Listo, aplicar</b>:"
+                        _kb = _multi_toggle_kb(profiles, ids)
+                        if not edit_telegram_message(chat_id, msg_id, _txt, _kb): enqueue_telegram(sess, chat_id, _txt, _kb)
                 elif action == "multi_apply":
                     pend = _multi_get_pending(sess, chat_id)
                     if not pend: enqueue_telegram(sess, chat_id, "⚠️ No hay selección en curso. Toca 👥 Varios para empezar.", kb_global())
@@ -754,11 +834,11 @@ def telegram_webhook():
                 elif texto in ("📊 Ver Estados (🟢/🔴)", "/estado"):
                     enqueue_telegram(sess, chat_id, "📊 <b>ESTADO GENERAL</b>\n" + "\n".join(profile_status_line(p) for p in profiles), kb_global())
                 elif texto == "📸 Foto de Todos":
-                    fan_out(sess, profiles, "photo", {"reason": "admin"}, f"tg:{uid}"); enqueue_telegram(sess, chat_id, f"📸 Foto solicitada a {len(profiles)} perfiles (escalonada).", kb_global())
+                    fan_out(sess, profiles, "photo", {"reason": "admin"}, f"tg:{uid}"); enqueue_telegram(sess, chat_id, f"📸 Foto solicitada a {len(profiles)} perfiles, <b>de una en una</b> (~10 s entre cada una).", kb_global())
                 elif texto == "⏸️ Pausar todas":
-                    fan_out(sess, profiles, "pause", {"reason": "admin"}, f"tg:{uid}", paused=True); enqueue_telegram(sess, chat_id, f"🔴 Pausar todas: {len(profiles)} órdenes creadas.", kb_global())
+                    fan_out(sess, profiles, "pause", {"reason": "admin"}, f"tg:{uid}", paused=True); enqueue_telegram(sess, chat_id, f"🔴 Pausar todas: {len(profiles)} perfil(es) se apagarán <b>de uno en uno</b> (~10 s entre cada uno).", kb_global())
                 elif texto == "▶️ Reanudar todas":
-                    fan_out(sess, profiles, "resume", {"reason": "admin"}, f"tg:{uid}", paused=False); enqueue_telegram(sess, chat_id, f"🟢 Reanudar todas: {len(profiles)} órdenes creadas.", kb_global())
+                    fan_out(sess, profiles, "resume", {"reason": "admin"}, f"tg:{uid}", paused=False); enqueue_telegram(sess, chat_id, f"🟢 Reanudar todas: {len(profiles)} perfil(es) se encenderán <b>de uno en uno</b> (~10 s entre cada uno).", kb_global())
                 elif texto.split()[0].lower() in ("/panel", "/menu", "/start") if texto else False:
                     enqueue_telegram(sess, chat_id, "🎛️ <b>PANEL — SEBASTIÁN MEGA v11</b>\nUsa los botones o toca un perfil en una foto.", kb_global())
                 return jsonify({"ok": True})
@@ -988,7 +1068,17 @@ def api_heartbeat():
     if not p: sess.close(); return jsonify({"ok": False, "error": "auth"}), 401
     tick(sess)
     p.last_seen_at = now_utc()
-    cmds = sess.query(Command).filter_by(profile_id=p.id, status="pending").order_by(Command.id).limit(20).all()
+    # fix18: solo entregar órdenes cuyo turno ya llegó (deliver_after <= ahora).
+    _now = now_utc()
+    _pend = sess.query(Command).filter_by(profile_id=p.id, status="pending").order_by(Command.id).all()
+    cmds = []
+    for c in _pend:
+        _da = getattr(c, "deliver_after", None)
+        if _da is not None:
+            if _da.tzinfo is None: _da = _da.replace(tzinfo=timezone.utc)
+            if _da > _now: continue  # aún no es su turno en el escalón
+        cmds.append(c)
+        if len(cmds) >= 20: break
     out = []
     for c in cmds:
         c.attempts += 1; out.append({"id": c.id, "type": c.type, "payload": json.loads(c.payload or "{}"), "idempotency_key": c.idempotency_key})
