@@ -301,11 +301,18 @@ def make_command(sess, profile, ctype, payload, idem_prefix, deliver_after=None)
 
 def apply_desired(sess, profile, paused=None, interval_min=None, pause_at_rd=None, resume_at_rd=None):
     if paused is not None:
+        _was_paused = bool(profile.paused)
         profile.paused = bool(paused)
         # Una orden inmediata (un perfil, panel, cajita) gana sobre cualquier pausa
         # escalonada pendiente: se cancela lo programado.
         profile.pending_paused = None; profile.pending_paused_at = None
-        if not paused and not profile.next_bump_at_utc:
+        if not paused and _was_paused:
+            # fix19: al reanudar, el próximo bump queda en +1 min. Es la referencia
+            # limpia de la alerta de silencio (usa next_bump_at vencido como gracia):
+            # sin esto, un next_bump_at viejo en el pasado dispararía un aviso falso
+            # justo al reanudar.
+            profile.next_bump_at_utc = now_utc() + timedelta(minutes=1)
+        elif not paused and not profile.next_bump_at_utc:
             profile.next_bump_at_utc = now_utc() + timedelta(minutes=int(profile.interval_min or 16))
     if interval_min is not None: profile.interval_min = max(1, int(interval_min))
     if pause_at_rd is not None: profile.pause_at_rd = pause_at_rd or ""
@@ -366,8 +373,9 @@ def tick(sess):
                 p.pending_paused = None; p.pending_paused_at = None
                 if _target != bool(p.paused):
                     p.paused = _target
-                    if not _target and not p.next_bump_at_utc:
-                        p.next_bump_at_utc = now_utc() + timedelta(minutes=int(p.interval_min or 16))
+                    if not _target:
+                        # fix19: referencia limpia al reanudar (ver apply_desired).
+                        p.next_bump_at_utc = now_utc() + timedelta(minutes=1)
                     make_command(sess, p, "pause" if _target else "resume", {"reason": "stagger"}, f"stagger:{p.id}:{int(_pat.timestamp())}")
                     changed.append(p.codigo)
         # Horario RD por ventana (no minuto exacto)
@@ -384,10 +392,16 @@ def tick(sess):
             make_command(sess, p, "resume", {"reason": "schedule_rd"}, f"sched-resume:{p.id}:{rd_date()}:{p.resume_at_rd}")
             changed.append(p.codigo)
         # Aviso de silencio: perfil activo (no pausado, fuera de su ventana de apagado
-        # RD, renta no vencida) que lleva más de (intervalo×2 + 15 min) sin reportar bump.
-        # Se exige además que el bump esté vencido por (intervalo + 15 min): así, al
-        # reanudar tras el horario de apagado, no salta un aviso falso (el bump recién
-        # programado tiene su tiempo de gracia). Un solo aviso hasta que vuelva a bumpear.
+        # RD, renta no vencida) que lleva demasiado sin reportar bump. Cubre el hueco
+        # que la alarma de la extensión no ve: botón BUMP TO TOP visible pero el sitio
+        # rechazando en bucle, o la pestaña muerta (el heartbeat del fondo sigue vivo
+        # aunque la pestaña no ejecute nada). Dos condiciones:
+        #  - sin bump por más de max(45 min, intervalo×2 + 15 min), y
+        #  - el próximo bump vencido por más de (intervalo + 5 min).
+        # La segunda condición es la gracia tras reanudar: al reanudar (manual, escalón
+        # u horario) next_bump_at queda en +1 min, así que no salta un aviso falso
+        # mientras el primer bump está en camino; si en ~intervalo+5 min no salió,
+        # algo está pegado de verdad. Un solo aviso hasta que vuelva a bumpear.
         if (not p.paused) and (not p.rental_expired) and (not schedule_should_pause(p)) and (not getattr(p, "silence_alerted", False)) and getattr(p, "pending_paused", None) is None:
             _ref = p.last_bump_at_utc or p.created_at
             _nbt = p.next_bump_at_utc
@@ -397,7 +411,7 @@ def tick(sess):
                 _iv = int(p.interval_min or 16)
                 _sin_bump_min = int((now_utc() - _ref).total_seconds() // 60)
                 _vencido_min = int((now_utc() - _nbt).total_seconds() // 60)
-                if _sin_bump_min > _iv * 2 + 15 and _vencido_min > _iv + 15:
+                if _sin_bump_min > max(45, _iv * 2 + 15) and _vencido_min > _iv + 5:
                     p.silence_alerted = True
                     _txt = f"{_sin_bump_min//60}h {_sin_bump_min%60}m" if _sin_bump_min >= 60 else f"{_sin_bump_min}m"
                     if ADMIN_CHAT_ID: enqueue_telegram(sess, ADMIN_CHAT_ID, f"🔇 <b>{esc(p.codigo)}</b> lleva {_txt} sin bumpear")
@@ -1229,6 +1243,7 @@ ERROR_LABELS = {
     "cuenta_bloqueada": "Cuenta bloqueada por el sitio",
     "aviso_amarillo": "Aviso amarillo sin corregir",
     "pagina_pegada": "Página pegada (no aparece BUMP TO TOP)",
+    "bloqueo_sitio": "El sitio rechaza el bump una y otra vez (límite 15 min)",
 }
 ERROR_DEDUPE_SEC = 1800  # mismo perfil + mismo tipo en menos de 30 min: no repetir el aviso
 
