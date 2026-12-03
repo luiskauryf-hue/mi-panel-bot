@@ -1,6 +1,8 @@
 # SEBASTIÁN MEGA v11 — Backend único
 # Un solo dueño del bot de Telegram (webhook), cola por perfil, estado deseado persistente.
 # La extensión NO contiene el token: se autentica con una api_key por perfil.
+# fix21: alarma repetida hasta confirmar (cuenta_bloqueada / aviso_amarillo) +
+# parada de emergencia de TODOS los perfiles al detectar un baneo.
 import os, json, time, hmac, hashlib, secrets, threading, html, shutil, random
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -64,6 +66,10 @@ class Profile(Base):
     last_error_type = Column(String, default="")  # último error reportado por la extensión (alarma)
     last_error_at = Column(DateTime(timezone=True), nullable=True)
     last_error_alert_at = Column(DateTime(timezone=True), nullable=True)  # cuándo salió el último aviso (dedupe 30 min)
+    # fix21: alarma repetida hasta confirmar (solo cuenta_bloqueada y aviso_amarillo).
+    alarm_unacked_type = Column(String, default="")  # tipo de alarma abierta sin confirmar ("" = ninguna)
+    alarm_unacked_at = Column(DateTime(timezone=True), nullable=True)  # cuándo se levantó la alarma
+    alarm_last_repeat_at = Column(DateTime(timezone=True), nullable=True)  # cuándo salió la última repetición
     silence_alerted = Column(Boolean, default=False)  # aviso de silencio ya enviado (se limpia al bumpear)
     paused = Column(Boolean, default=False); schedule_paused = Column(Boolean, default=False)
     # fix18: pausa/reanudar en lote ESCALONADA. pending_paused = estado al que debe pasar
@@ -187,6 +193,19 @@ for _col_sql18 in (
         from sqlalchemy import text as _sql_text18
         with engine.begin() as _conn18:
             _conn18.execute(_sql_text18(_col_sql18))
+    except Exception:
+        pass
+# fix21 (alarma repetida hasta confirmar): columnas nuevas en profiles, una por una.
+# Postgres-safe: TEXT con DEFAULT '' y TIMESTAMP sin default (nullable).
+for _col_sql21 in (
+    "ALTER TABLE profiles ADD COLUMN alarm_unacked_type TEXT DEFAULT ''",
+    "ALTER TABLE profiles ADD COLUMN alarm_unacked_at TIMESTAMP",
+    "ALTER TABLE profiles ADD COLUMN alarm_last_repeat_at TIMESTAMP",
+):
+    try:
+        from sqlalchemy import text as _sql_text21
+        with engine.begin() as _conn21:
+            _conn21.execute(_sql_text21(_col_sql21))
     except Exception:
         pass
 
@@ -350,6 +369,55 @@ def schedule_should_pause(profile, t=None):
     if ra: return t < ra
     return False
 
+# ---------- fix21: alarma repetida hasta confirmar + parada de emergencia ----------
+# Dos alarmas DISTINTAS, solo para el chat admin (nunca al cliente de renta):
+#  - cuenta_bloqueada (baneo): alarma que se repite cada ~60 s hasta que Luis
+#    toque «✅ Recibido», Y parada de emergencia de TODOS los perfiles (de uno
+#    en uno, con el escalón de fan_out) una sola vez por evento de baneo.
+#  - aviso_amarillo: la misma alarma repetida, SIN parar nada (Luis entra y lo
+#    resuelve a mano: OK -> botón azul).
+# Los demás tipos de error y el aviso de silencio quedan EXACTAMENTE como
+# estaban (un solo aviso, dedupe 30 min): esta lógica no los toca.
+ALARM_REPEAT_TYPES = {"cuenta_bloqueada", "aviso_amarillo"}
+ALARM_SEVERITY = {"aviso_amarillo": 1, "cuenta_bloqueada": 2}  # el baneo manda sobre el amarillo
+ALARM_REPEAT_SEC = 60  # cada cuánto se repite la alarma sin confirmar
+ALARM_LABELS = {
+    "cuenta_bloqueada": "Cuenta bloqueada por el sitio",
+    "aviso_amarillo": "Aviso amarillo sin corregir",
+}
+
+def _alarm_kb(p, etype):
+    return {"inline_keyboard": [[{"text": "✅ Recibido", "callback_data": f"adm:ack_alarm:{p.id}:{etype}"}]]}
+
+def _alarm_text(p, etype, repeat=False, stopped=0):
+    hora = rd_now().strftime("%I:%M %p")
+    if etype == "cuenta_bloqueada":
+        txt = f"🚨 <b>ALARMA DE BANEO</b>\n<b>{esc(p.codigo)}</b> — {ALARM_LABELS[etype]} ({hora} RD)"
+        if stopped:
+            txt += f"\n🛑 Parada de emergencia: pausando TODOS los perfiles ({stopped}) de uno en uno."
+    else:
+        txt = f"🚨 <b>{esc(p.codigo)}</b> — {ALARM_LABELS.get(etype, etype)} ({hora} RD)\nEntra a ese perfil y resuélvelo (OK → botón azul)."
+    if repeat:
+        txt += "\n🔁 Sigue sin confirmar. Toca «✅ Recibido» para detener la repetición."
+    else:
+        txt += "\nToca «✅ Recibido» para confirmar."
+    return txt
+
+def _clear_alarm(p):
+    p.alarm_unacked_type = ""; p.alarm_unacked_at = None; p.alarm_last_repeat_at = None
+
+def _emergency_stop_all(sess, source_profile):
+    # Parada de emergencia por baneo: TODOS los perfiles, de uno en uno
+    # (fan_out + pending_paused, el escalón de fix18). Nada se reanuda solo:
+    # se apaga la marca de horario para que el fin de la ventana RD no
+    # reanude perfiles tras la emergencia; Luis reanuda a mano cuando decida.
+    profiles = sess.query(Profile).order_by(Profile.id).all()
+    for pr in profiles:
+        pr.schedule_paused = False
+    fan_out(sess, profiles, "pause", {"reason": "emergency_ban"},
+            f"emergency-ban:{source_profile.id}:{int(now_utc().timestamp())}", paused=True)
+    return len(profiles)
+
 def tick(sess):
     changed = []
     for p in sess.query(Profile).all():
@@ -415,6 +483,19 @@ def tick(sess):
                     p.silence_alerted = True
                     _txt = f"{_sin_bump_min//60}h {_sin_bump_min%60}m" if _sin_bump_min >= 60 else f"{_sin_bump_min}m"
                     if ADMIN_CHAT_ID: enqueue_telegram(sess, ADMIN_CHAT_ID, f"🔇 <b>{esc(p.codigo)}</b> lleva {_txt} sin bumpear")
+                    changed.append(p.codigo)
+        # fix21: repetidor de la alarma sin confirmar (baneo / aviso amarillo).
+        # Cada ~60 s vuelve a avisar SOLO al chat admin hasta que Luis toque
+        # «✅ Recibido» o el perfil se recupere (un bump nuevo limpia la alarma
+        # en report-bump). No pausa ni reanuda nada por sí mismo.
+        _at = getattr(p, "alarm_unacked_type", "") or ""
+        if _at in ALARM_REPEAT_TYPES and ADMIN_CHAT_ID:
+            _last = getattr(p, "alarm_last_repeat_at", None) or getattr(p, "alarm_unacked_at", None)
+            if _last is not None:
+                if _last.tzinfo is None: _last = _last.replace(tzinfo=timezone.utc)
+                if (now_utc() - _last).total_seconds() >= ALARM_REPEAT_SEC:
+                    p.alarm_last_repeat_at = now_utc()
+                    enqueue_telegram(sess, ADMIN_CHAT_ID, _alarm_text(p, _at, repeat=True), _alarm_kb(p, _at))
                     changed.append(p.codigo)
         # Bump vencido y perfil vivo (<5 min). Si tiene una pausa escalonada en camino,
         # no crearle un bump que quedaría huérfano al apagarse.
@@ -638,7 +719,18 @@ def telegram_webhook():
             if is_admin and data.startswith("adm:"):
                 parts = data.split(":"); action = parts[1] if len(parts) > 1 else ""
                 profiles = sess.query(Profile).order_by(Profile.id).all()
-                if action == "pause_all":
+                if action == "ack_alarm" and len(parts) >= 4:
+                    # fix21: «✅ Recibido» de la alarma repetida. Confirma la alarma
+                    # abierta de ese perfil (sea el tipo que sea: si subió de nivel,
+                    # el botón viejo confirma la actual) y detiene las repeticiones.
+                    p = sess.query(Profile).filter_by(id=int(parts[2])).first()
+                    if p:
+                        if getattr(p, "alarm_unacked_type", ""):
+                            _clear_alarm(p); sess.commit()
+                            enqueue_telegram(sess, chat_id, f"✅ Recibido: alarma de <b>{esc(p.codigo)}</b> confirmada. Ya no se repetirá.", kb_global())
+                        else:
+                            enqueue_telegram(sess, chat_id, f"ℹ️ La alarma de <b>{esc(p.codigo)}</b> ya estaba cerrada.", kb_global())
+                elif action == "pause_all":
                     fan_out(sess, profiles, "pause", {"reason": "admin"}, idem, paused=True)
                     enqueue_telegram(sess, chat_id, f"🔴 Pausar todas: {len(profiles)} perfil(es) se apagarán <b>de uno en uno</b> (~10 s entre cada uno). Cada perfil confirmará por heartbeat.", kb_global())
                 elif action == "resume_all":
@@ -1213,6 +1305,7 @@ def api_report_bump():
         if p.bumps_date != today: p.bumps_date = today; p.bumps_today = 0
         p.bumps_today += 1; p.bumps_total += 1; p.last_bump_at_utc = now_utc(); p.last_seen_at = now_utc()
         p.silence_alerted = False  # volvió a bumpear: el aviso de silencio se rearma
+        _clear_alarm(p)  # fix21: volvió a bumpear: la alarma sin confirmar se limpia sola
         p.next_bump_at_utc = now_utc() + timedelta(minutes=int(p.interval_min or 16))
     sess.commit()
     destino = p.client_chat_id if (p.is_rental and p.client_chat_id) else ADMIN_CHAT_ID
@@ -1276,6 +1369,27 @@ def api_report_error():
                    and (now - last_alert).total_seconds() < ERROR_DEDUPE_SEC)
     p.last_error_type = etype; p.last_error_at = now; p.last_seen_at = now
     alerted = False
+    # fix21: cuenta_bloqueada y aviso_amarillo usan la alarma repetida hasta
+    # confirmar (con parada de emergencia si es baneo). Los demás tipos siguen
+    # con el aviso único de siempre (dedupe 30 min), sin cambios.
+    if etype in ALARM_REPEAT_TYPES:
+        cur = getattr(p, "alarm_unacked_type", "") or ""
+        # Evento nuevo = no había alarma abierta, o el tipo nuevo es MÁS grave
+        # que la abierta (amarillo -> baneo). Si es el mismo tipo, es el mismo
+        # evento: el repetidor de tick() sigue avisando y la parada de
+        # emergencia NO se vuelve a disparar. Si es menos grave, se mantiene
+        # la alarma mayor abierta.
+        new_event = (not cur) or (ALARM_SEVERITY[etype] > ALARM_SEVERITY.get(cur, 0))
+        if new_event:
+            p.alarm_unacked_type = etype; p.alarm_unacked_at = now; p.alarm_last_repeat_at = now
+            p.last_error_alert_at = now; alerted = True
+            stopped = 0
+            if etype == "cuenta_bloqueada":
+                stopped = _emergency_stop_all(sess, p)
+            # La alarma va SOLO al chat admin, nunca al cliente de renta.
+            if ADMIN_CHAT_ID:
+                enqueue_telegram(sess, ADMIN_CHAT_ID, _alarm_text(p, etype, stopped=stopped), _alarm_kb(p, etype))
+        sess.commit(); sess.close(); return jsonify({"ok": True, "alerted": alerted})
     if not same_recent:
         p.last_error_alert_at = now; alerted = True
         # El aviso va SOLO al chat admin, nunca al cliente de renta.
